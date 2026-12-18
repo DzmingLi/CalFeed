@@ -1,0 +1,20 @@
+local
+  $(SML_LIB)/basis/basis.mlb
+in
+  ../Calendar/calendar.mlb
+  local
+    event.sig
+    todo.sig
+    time-zone.sig
+    cal-feed.sig
+    content-line.sml
+    date-time.sml
+    duration.sml
+    recurrence.sml
+    event.sml
+    todo.sml
+    time-zone.sml
+  in
+    cal-feed.sml
+  end
+end

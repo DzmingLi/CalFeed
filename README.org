@@ -1,0 +1,256 @@
+#+title: CalFeed
+
+A Standard ML library for publishing calendar feeds in iCalendar format.
+
+Build a =CalFeed.t= from events and tasks, then call =CalFeed.toString=
+to generate an =.ics= file. Publish the file at a stable URL so people
+can subscribe to it. Calendar clients expand recurring events, apply
+schedule changes and resolve daylight saving time.
+
+CalFeed writes a [[https://www.rfc-editor.org/rfc/rfc5545.html][subset of RFC 5545]]. It encodes components in the order
+you supply them. Your application is responsible for the consistency
+of the feed.
+
+CalFeed uses [[https://github.com/DzmingLi/Calendar][Calendar]] for dates and times. The [[file:cal-feed.sig][CAL_FEED signature]]
+describes the public interface.
+
+* Generate a feed
+
+This example publishes a monthly review on the 31st. Keep the UID
+stable across site builds. Later examples reuse these definitions.
+
+#+begin_src sml
+structure D = Calendar.Date
+structure M = Calendar.Month
+structure W = Calendar.Weekday
+structure A = Calendar.Time
+structure R = CalFeed.Recurrence
+
+val stamp = A.now ()
+val start = D.date {year=2027, month=M.Jan, day=31}
+val monthly = R.monthly {interval=1, monthDays=[31], days=[],
+                         positions=[], limit=R.count 6}
+
+val meeting : CalFeed.Event.t =
+  {uid="review@example.org", stamp=stamp, start=CalFeed.Date start, finish=NONE,
+   summary=SOME "Monthly review", description=NONE, location=SOME "Room 7",
+   url=NONE, rule=SOME monthly, rdates=[], exdates=[]}
+
+val feed : CalFeed.t =
+  {prodId="-//Example//Website//EN", components=[CalFeed.Event meeting]}
+val ics = CalFeed.toString feed
+#+end_src
+
+The result contains one VEVENT with
+~RRULE:FREQ=MONTHLY;BYMONTHDAY=31;COUNT=6~. A calendar client skips
+months without a 31st. Use =monthDays=[~1]= for the last day of each month.
+
+The =finish= field takes an optional =CalFeed.Event.ending=. Use
+=SOME (CalFeed.Event.End stop)= for an exclusive end date or date-time,
+or =SOME (CalFeed.Event.Lasts lengthOfTalk)= for a duration. You can
+pattern match on both constructors. The time zone example below uses
+a 90-minute duration.
+
+CalFeed returns a string with CRLF line endings. It escapes TEXT
+values and folds UTF-8 lines at 75 octets. To preserve those bytes
+when writing a file, use binary output.
+
+#+begin_src sml
+fun writeFeed (path, feed) =
+  let
+    val bytes = Byte.stringToBytes (CalFeed.toString feed)
+    val out = BinIO.openOut path
+  in
+    (BinIO.output (out,bytes) handle e => (BinIO.closeOut out; raise e));
+    BinIO.closeOut out
+  end
+
+val () = writeFeed ("calendar.ics",feed)
+#+end_src
+
+* Tasks
+
+A feed contains an ordered list of components.
+=CalFeed.Event.t= is the [[file:event.sig][event record]] and =CalFeed.Event meeting= puts the record
+in that list. [[file:todo.sig][Tasks]] follow the same pattern. The task below starts on
+the meeting date and is due the following day.
+
+#+begin_src sml
+val notes : CalFeed.Todo.t =
+  {uid="notes@example.org", stamp=stamp, summary=SOME "Send notes",
+   start=SOME (CalFeed.Date start), due=SOME (CalFeed.Date (D.+ (start,1)))}
+
+val agenda = CalFeed.toString
+  {prodId= #prodId feed, components=[CalFeed.Event meeting,CalFeed.Todo notes]}
+#+end_src
+
+* Recurrence and overrides
+
+Choose =R.Forever=, =R.count n= or =R.Until cutoff= for the limit.
+The [[https://www.rfc-editor.org/rfc/rfc5545.html#section-3.3.10][COUNT rule part]] includes the first occurrence. For example, the weekly
+rule below schedules six meetings in total on Mondays and Wednesdays.
+The monthly rule selects the last weekday of each month, ignoring holidays.
+
+#+begin_src sml
+val weekly = R.weekly {interval=1, days=[W.Mon,W.Wed], limit=R.count 6}
+val lastWeekday = R.monthly
+  {interval=1, monthDays=[], days=map R.Every [W.Mon,W.Tue,W.Wed,W.Thu,W.Fri],
+   positions=[~1], limit=R.Forever}
+val lastDay = D.date {year=2027, month=M.Dec, day=31}
+val daily = R.daily {interval=1, days=[], limit=R.Until (R.Date lastDay)}
+#+end_src
+
+An empty list omits that selector. Use =R.weeklyFrom W.Sun= to set an
+explicit week start. Use =R.yearly= for anniversaries and =R.yearlyIn=
+to select a month. For an all-day event, use a date cutoff. For a timed
+event, use =R.Until (R.DateTime dt)= with a floating date-time for a
+floating event and a UTC instant for a UTC or zoned event.
+
+Use =rdates= for additional starts and =exdates= to skip a meeting.
+To reschedule a particular meeting, identify it by its original start
+and supply a replacement VEVENT with the same UID. The example moves the
+March 31 review to April 1.
+
+#+begin_src sml
+val original = D.date {year=2027, month=M.Mar, day=31}
+val replacement : CalFeed.Event.t =
+  {uid= #uid meeting, stamp=stamp, start=CalFeed.Date (D.+ (original,1)), finish=NONE,
+   summary= #summary meeting, description=NONE, location=SOME "Room 2",
+   url=NONE, rule=NONE, rdates=[], exdates=[]}
+val move = CalFeed.Override
+  {recurrenceId=CalFeed.Date original, range=CalFeed.Event.Single,
+   event=replacement, cancelled=false}
+val updated = CalFeed.toString
+  {prodId= #prodId feed, components=[CalFeed.Event meeting,move]}
+#+end_src
+
+=CalFeed.Event.ThisAndFuture= writes ~RANGE=THISANDFUTURE~ on RECURRENCE-ID.
+For cancellation, set =cancelled=true= and provide an event with the
+original DTSTART. CalFeed emits ~STATUS:CANCELLED~. It keeps the
+master and override as separate components. See [[https://www.rfc-editor.org/rfc/rfc5545.html#section-3.8.4.4][RFC 5545 section 3.8.4.4]].
+
+* Time zone definitions
+
+For each zone referenced by =CalFeed.zoned (id,localTime)=, include one
+matching [[file:time-zone.sig][VTIMEZONE]] in the feed. Use =CalFeed.TimeZone.fixed= for a
+constant offset. Offsets are in minutes east of UTC.
+
+#+begin_src sml
+structure Z = CalFeed.TimeZone
+val east = Z.fixed {id="Example/East", zone=A.Zone.fromMinutes 480}
+#+end_src
+
+For a seasonal zone, supply the local start and both offsets for
+each STANDARD or DAYLIGHT observance. The following example describes
+a change to UTC-04:00 in March and a return to UTC-05:00 in November.
+
+#+begin_src sml
+fun localTime (month, day, hour) : A.localTime =
+  {date=D.date {year=2027, month=month, day=day},
+   time=Calendar.TimeOfDay.time {hour=hour, minute=0, second=0}}
+
+fun change (kind, month, day, sunday, oldOffset, newOffset) : Z.observance =
+  {kind=kind, start=localTime (month,day,2),
+   offsetFrom=A.Zone.fromMinutes oldOffset, offsetTo=A.Zone.fromMinutes newOffset,
+   names=[], comments=[], rdates=[],
+   rule=SOME (R.yearlyIn {interval=1, month=month, monthDays=[],
+                          days=[R.nth (sunday,W.Sun)], limit=R.Forever})}
+
+val seasonal : Z.t =
+  {id="Example/Seasonal", lastModified=NONE,
+   observances=[
+     change (Z.Daylight,M.Mar,14,2,~300,~240),
+     change (Z.Standard,M.Nov,7,1,~240,~300)]}
+
+val lengthOfTalk = CalFeed.Duration.duration {days=0, hours=1, minutes=30, seconds=0}
+val talk : CalFeed.Event.t =
+  {uid="talk@example.org", stamp=stamp,
+   start=CalFeed.zoned (#id seasonal,localTime (M.Mar,15,9)),
+   finish=SOME (CalFeed.Event.Lasts lengthOfTalk), summary=SOME "Morning talk",
+   description=NONE, location=NONE, url=NONE,
+   rule=NONE, rdates=[], exdates=[]}
+
+val zoned = CalFeed.toString
+  {prodId= #prodId feed, components=[CalFeed.TimeZone seasonal,CalFeed.Event talk]}
+#+end_src
+
+* Supported subset
+
+| Component | Fields |
+|-----------+--------|
+| VCALENDAR | VERSION 2.0, PRODID and the supplied components |
+| VEVENT | UID, DTSTAMP, DTSTART, DTEND or DURATION, SUMMARY, DESCRIPTION, LOCATION, URL, RRULE, RDATE, EXDATE |
+| VEVENT override | VEVENT fields, RECURRENCE-ID, optional RANGE and STATUS:CANCELLED |
+| VTODO | UID, DTSTAMP, optional DTSTART, DUE and SUMMARY |
+| VTIMEZONE | TZID, optional LAST-MODIFIED, STANDARD and DAYLIGHT observances |
+| Observance | DTSTART, TZOFFSETFROM, TZOFFSETTO, optional TZNAME, COMMENT, RRULE and RDATE |
+
+CalFeed supports all-day dates, floating local times, UTC instants
+and local readings with an unquoted TZID. Clock times include whole
+seconds. RRULE supports INTERVAL and either COUNT or UNTIL.
+
+| Frequency | Additional selectors |
+|-----------+----------------------|
+| DAILY | Unnumbered BYDAY |
+| WEEKLY | Unnumbered BYDAY and WKST |
+| MONTHLY | BYMONTHDAY, BYDAY including 1MO and -1FR, and BYSETPOS |
+| YEARLY | One optional BYMONTH, with BYDAY or BYMONTHDAY selectors when a month is given |
+
+* Construction and encoding
+
+Checked constructors raise the Basis exception =Fail= immediately on
+invalid arguments. =CalFeed.toString= raises =Fail= for encoding errors.
+Other libraries can also raise =Fail=, so keep the handler close to
+the call you want to check. This example prints
+=Recurrence.count must be positive, got 0=.
+
+#+begin_src sml
+val () =
+  (ignore (R.count 0)
+   handle Fail message => print (message ^ "\n"))
+#+end_src
+
+Messages identify the argument or property. List indices and byte
+offsets start at zero. For example, a 32 in the second slot of
+=monthDays= is reported as =monthDays[1]=. The wording is for people
+and may change.
+
+- =R.count n= requires a positive count. =R.nth (n,day)= accepts nonzero
+  ordinals with absolute value at most 53. Use =R.nth (~1,W.Fri)= for the last Friday.
+- Rule constructors check intervals, month days and positions. BYSETPOS
+  requires at least one day selector.
+- =CalFeed.Duration= requires a positive duration. The constructors
+  =weeks=, =days=, =hours=, =minutes= and =seconds= raise =Fail= for
+  zero or negative arguments. The =duration= constructor accepts
+  nonnegative fields with at least one positive value. Weeks stand alone.
+- =CalFeed.zoned= and =CalFeed.TimeZone.fixed= require a nonempty ID usable
+  as an [[https://www.rfc-editor.org/rfc/rfc5545.html#section-3.2.19][unquoted TZID parameter]]. Double quotes, commas, colons, semicolons
+  and disallowed control characters raise =Fail=.
+
+Events and tasks are plain SML records. Use the functions above to build
+their fields. The types =R.limit=, =R.day=, =CalFeed.start= and
+=CalFeed.Duration.t= are abstract.
+
+=CalFeed.toString= writes each component directly, without sorting,
+deduplicating or checking relationships between fields or components.
+For example, two events with the same UID produce two VEVENTs in the
+order supplied, even if neither is an override.
+
+Supply UTF-8 strings. CalFeed escapes TEXT values and folds lines at
+75 octets. When a field contains a disallowed control character, the
+message gives its byte offset in the original value, before escaping.
+CalFeed writes the event URL literally. It rejects raw line breaks and
+other disallowed control characters without checking URI syntax or
+contacting the server.
+
+* Limits
+
+The library has no reader for property values or =.ics= documents.
+
+CalFeed does not expand recurrences, convert between time zones or
+consult a time zone database. Calendar clients resolve daylight saving
+gaps and overlaps.
+
+The library omits VALARM, VJOURNAL, VFREEBUSY, invitations and attendees,
+attachments, arbitrary extension properties, sub-daily rules, recurring
+tasks and server-side scheduling.
